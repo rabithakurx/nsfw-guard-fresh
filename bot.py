@@ -1,6 +1,5 @@
 import os
 import re
-import io
 import html
 import tempfile
 import asyncio
@@ -17,6 +16,7 @@ from nudenet import NudeDetector
 from telegram import (
     Update,
     BotCommand,
+    BotCommandScopeChat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ChatPermissions,
@@ -36,19 +36,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Initialize NudeNet Deep Learning ONNX Detector once at startup
+# Load NudeNet Deep Learning ONNX Detector
 logger.info("Loading NudeNet AI Vision Model...")
 AI_DETECTOR = NudeDetector()
 logger.info("NudeNet AI Vision Model loaded successfully!")
 
+# Permanent Owner ID Lock (8707763476)
+OWNER_ID: int = int(os.environ.get("OWNER_ID", "8707763476").strip())
+
 BANNER_FILE_ID = os.environ.get("BANNER_FILE_ID", "").strip()
 
-# Strict = catches exposed chest/buttocks/genitalia even at 30% confidence
-# Normal = catches explicit nudity/genitalia/exposed parts at 48% confidence
 STRICT_THRESHOLD = 0.30
 NORMAL_THRESHOLD = 0.48
 
-# Explicit body-part labels detected by NudeNet AI
 STRICT_LABELS = {
     "FEMALE_GENITALIA_EXPOSED",
     "MALE_GENITALIA_EXPOSED",
@@ -131,6 +131,10 @@ def get_cfg(chat_id: int) -> dict:
     return CHAT_SETTINGS[chat_id]
 
 
+def is_owner(user_id: int) -> bool:
+    return user_id == OWNER_ID
+
+
 def record_log(user_name: str, user_id: int, action: str, item_type: str, score: float = 0.0):
     ts = datetime.now().strftime("%H:%M")
     safe_name = html.escape(user_name[:18])
@@ -148,7 +152,6 @@ async def auto_delete_later(message, delay: int = 5):
 
 
 def detect_ai_nsfw_from_image_path(img_path: str, is_strict: bool) -> float:
-    """Runs NudeNet ONNX deep-learning object detection on a single image frame."""
     try:
         detections = AI_DETECTOR.detect(img_path)
         target_classes = STRICT_LABELS if is_strict else NORMAL_LABELS
@@ -165,14 +168,9 @@ def detect_ai_nsfw_from_image_path(img_path: str, is_strict: bool) -> float:
 
 
 def scan_file_sync(file_path: str, is_video: bool, is_strict: bool) -> float:
-    """
-    Scans either a static image/sticker (WebP/PNG/JPG) OR extracts multiple frames
-    from a video sticker (.webm), GIF, or MP4 video so moving stickers never bypass!
-    """
     temp_frames = []
     try:
         if not is_video:
-            # Convert WebP/RGBA stickers cleanly to RGB JPG for NudeNet
             img = Image.open(file_path).convert("RGBA")
             bg = Image.new("RGBA", img.size, (20, 20, 25, 255))
             rgb = Image.alpha_composite(bg, img).convert("RGB")
@@ -185,7 +183,6 @@ def scan_file_sync(file_path: str, is_video: bool, is_strict: bool) -> float:
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             if total_frames <= 0:
                 total_frames = 10
-            # Sample 3 frames (start, middle, end) for ultra-fast video/sticker scan
             sample_indices = sorted(set([0, total_frames // 2, max(0, total_frames - 2)]))
             best_score = 0.0
             for idx in sample_indices:
@@ -214,9 +211,9 @@ def scan_file_sync(file_path: str, is_video: bool, is_strict: bool) -> float:
                     pass
 
 
-# --- Clean Transparent Keyboards ---
+# --- Owner-Only vs Public Keyboards ---
 
-def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+def get_owner_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(sc("📊 live status"), callback_data="nav_status"),
@@ -226,6 +223,17 @@ def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(sc("🎛️ mode settings"), callback_data="nav_settings"),
             InlineKeyboardButton(sc("📘 guide & rules"), callback_data="nav_help"),
         ],
+        [
+            InlineKeyboardButton(
+                sc("➕ add guardian to group"),
+                url=f"https://t.me/{bot_username}?startgroup=true",
+            )
+        ],
+    ])
+
+
+def get_public_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 sc("➕ add guardian to group"),
@@ -261,29 +269,40 @@ def get_back_keyboard(refresh_target: str = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([row])
 
 
-# --- Blockquote Messages ---
+# --- Blockquote Views ---
 
 def get_mode_text(thresh: float) -> str:
     return sc("strict") if thresh <= 0.35 else sc("normal")
 
 
-def render_main_text(chat_id: int) -> str:
+def render_owner_main_text(chat_id: int) -> str:
     cfg = get_cfg(chat_id)
     status = sc("active") if cfg["enabled"] else sc("paused")
     mode_label = get_mode_text(cfg["threshold"])
     return sc(
-        "🛡️ <b>privacy hub  |  nsfw guardian</b>\n"
+        "🛡️ <b>privacy hub  |  nsfw guardian (owner panel)</b>\n"
         "<blockquote>"
         "ai-powered real-time 18+ photo, video sticker, gif &amp; text moderation.\n\n"
+        f"• <b>owner id:</b> <code>{OWNER_ID}</code>\n"
         f"• <b>system status:</b> <code>{status}</code>\n"
         f"• <b>filter mode:</b> <code>{mode_label}</code>\n"
-        "• <b>ai engine:</b> <code>nudenet neural vision</code>\n"
         f"• <b>members (1st):</b> delete + {cfg['mute_minutes']}m mute\n"
         "• <b>members (2nd):</b> delete + group kick\n"
         "• <b>group admins:</b> delete + warning only\n"
         f"• <b>alert timer:</b> vanishes in {cfg['alert_delete_sec']}s"
         "</blockquote>\n"
-        "⚡ <i>select an option below to configure or inspect activity:</i>"
+        "🔒 <i>private owner controls — hidden from all other users:</i>"
+    )
+
+
+def render_public_text() -> str:
+    return sc(
+        "🛡️ <b>privacy hub  |  nsfw guardian</b>\n"
+        "<blockquote>"
+        "automated ai moderation guard protecting groups from 18+ media, stickers, gifs, and explicit links.\n\n"
+        "• <b>status:</b> <code>online &amp; active</code>\n"
+        "• <b>access:</b> <code>owner-locked control panel</code>"
+        "</blockquote>"
     )
 
 
@@ -311,21 +330,21 @@ def render_status_text(chat_id: int) -> str:
 def render_logs_text() -> str:
     if not MOD_LOGS:
         return sc(
-            "📜 <b>moderation audit logs</b>\n"
+            "📜 <b>private owner audit logs</b>\n"
             "<blockquote>"
             "no policy violations recorded yet. all monitored chats are clean."
             "</blockquote>"
         )
     lines = "\n".join([f"• <code>{entry}</code>" for entry in list(MOD_LOGS)[:12]])
     return (
-        sc("📜 <b>moderation audit logs  |  recent 12</b>\n")
+        sc("📜 <b>private owner audit logs  |  recent 12</b>\n")
         + f"<blockquote>{lines}</blockquote>"
     )
 
 
 def render_help_text() -> str:
     return sc(
-        "📘 <b>setup &amp; enforcement guide</b>\n"
+        "📘 <b>owner setup &amp; enforcement guide</b>\n"
         "<blockquote>"
         "<b>1. required group permissions</b>\n"
         "promote the bot to <b>admin</b> with <code>delete messages</code> and <code>ban users</code> enabled.\n\n"
@@ -333,7 +352,7 @@ def render_help_text() -> str:
         "• <b>members (1st offense):</b> deleted immediately + <b>5-minute mute</b>.\n"
         "• <b>members (2nd offense):</b> deleted immediately + <b>kicked from group</b>.\n"
         "• <b>group admins:</b> content deleted + formal warning (never muted or kicked).\n\n"
-        "<b>3. commands</b>\n"
+        "<b>3. private owner commands</b>\n"
         "/start · /nsfw · /status · /logs · /check · /setbanner"
         "</blockquote>"
     )
@@ -342,13 +361,23 @@ def render_help_text() -> str:
 async def post_init(application: Application):
     global BANNER_FILE_ID
     await application.bot.set_my_commands([
-        BotCommand("start", sc("open nsfw guardian dashboard")),
-        BotCommand("nsfw", sc("switch between strict & normal mode")),
-        BotCommand("check", sc("verify bot admin permissions in group")),
-        BotCommand("status", sc("view live moderation metrics")),
-        BotCommand("logs", sc("inspect recent enforcement logs")),
-        BotCommand("help", sc("view setup guide & rules")),
+        BotCommand("start", sc("open nsfw guardian")),
     ])
+    try:
+        await application.bot.set_my_commands(
+            [
+                BotCommand("start", sc("open owner control panel")),
+                BotCommand("nsfw", sc("switch strict / normal mode")),
+                BotCommand("logs", sc("view private audit logs")),
+                BotCommand("status", sc("view live telemetry")),
+                BotCommand("setbanner", sc("update dashboard banner")),
+                BotCommand("check", sc("check group permissions")),
+            ],
+            scope=BotCommandScopeChat(chat_id=OWNER_ID),
+        )
+    except Exception as e:
+        logger.warning(f"Owner command scope will register once owner messages bot: {e}")
+
     if not BANNER_FILE_ID:
         try:
             me = await application.bot.get_me()
@@ -359,9 +388,49 @@ async def post_init(application: Application):
             logger.warning(f"Could not fetch bot profile photo: {e}")
 
 
+async def deny_non_owner(update: Update):
+    msg = await update.message.reply_text(
+        sc("<blockquote>⛔ <b>access denied:</b> this command is restricted to the bot owner.</blockquote>"),
+        parse_mode="HTML",
+    )
+    asyncio.create_task(auto_delete_later(msg, 4))
+
+
 # --- Command & Callback Handlers ---
 
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat_id = update.effective_chat.id
+    me = await context.bot.get_me()
+
+    if is_owner(user.id):
+        caption = render_owner_main_text(chat_id)
+        markup = get_owner_main_keyboard(me.username)
+        if BANNER_FILE_ID:
+            try:
+                await update.message.reply_photo(
+                    photo=BANNER_FILE_ID,
+                    caption=caption,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                )
+                return
+            except Exception as e:
+                logger.warning(f"Banner send failed: {e}")
+        await update.message.reply_text(caption, reply_markup=markup, parse_mode="HTML")
+    else:
+        await update.message.reply_text(
+            render_public_text(),
+            reply_markup=get_public_keyboard(me.username),
+            parse_mode="HTML",
+        )
+
+
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     chat = update.effective_chat
     if chat.type == "private":
         await update.message.reply_text(
@@ -390,44 +459,31 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(auto_delete_later(msg, 10))
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    me = await context.bot.get_me()
-    caption = render_main_text(chat_id)
-    markup = get_main_keyboard(me.username)
-
-    if BANNER_FILE_ID:
-        try:
-            await update.message.reply_photo(
-                photo=BANNER_FILE_ID,
-                caption=caption,
-                reply_markup=markup,
-                parse_mode="HTML",
-            )
-            return
-        except Exception as e:
-            logger.warning(f"Banner send failed: {e}")
-
-    await update.message.reply_text(caption, reply_markup=markup, parse_mode="HTML")
-
-
 async def cmd_setbanner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     global BANNER_FILE_ID
     reply = update.message.reply_to_message
     if not reply or not reply.photo:
         await update.message.reply_text(
-            sc("<blockquote>reply to any image with /setbanner to update the dashboard banner.</blockquote>"),
+            sc("<blockquote>reply to any image with /setbanner to update the owner dashboard banner.</blockquote>"),
             parse_mode="HTML",
         )
         return
     BANNER_FILE_ID = reply.photo[-1].file_id
     await update.message.reply_text(
-        sc("<blockquote>✓ banner updated successfully. send /start to preview.</blockquote>"),
+        sc("<blockquote>✓ owner banner updated successfully. send /start to preview.</blockquote>"),
         parse_mode="HTML",
     )
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     chat_id = update.effective_chat.id
     await update.message.reply_text(
         render_status_text(chat_id),
@@ -437,6 +493,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     await update.message.reply_text(
         render_logs_text(),
         reply_markup=get_back_keyboard("nav_logs"),
@@ -445,6 +505,10 @@ async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     await update.message.reply_text(
         render_help_text(),
         reply_markup=get_back_keyboard(),
@@ -453,13 +517,17 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await deny_non_owner(update)
+        return
+
     chat_id = update.effective_chat.id
     cfg = get_cfg(chat_id)
 
     if not context.args:
         await update.message.reply_text(
             sc(
-                "🎛️ <b>sensitivity mode</b>\n"
+                "🎛️ <b>sensitivity mode (owner only)</b>\n"
                 "<blockquote>"
                 f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n"
                 "• <b>strict:</b> catches borderline exposure &amp; 18+ media.\n"
@@ -507,6 +575,15 @@ async def update_panel_message(query, text: str, markup: InlineKeyboardMarkup):
 
 async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = query.from_user.id
+
+    if not is_owner(user_id):
+        await query.answer(
+            "⛔ Owner Only: Logs & settings are restricted to the bot owner.",
+            show_alert=True,
+        )
+        return
+
     await query.answer()
     chat_id = query.message.chat.id
     data = query.data
@@ -514,7 +591,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "nav_main":
         me = await context.bot.get_me()
-        await update_panel_message(query, render_main_text(chat_id), get_main_keyboard(me.username))
+        await update_panel_message(query, render_owner_main_text(chat_id), get_owner_main_keyboard(me.username))
     elif data == "nav_status":
         await update_panel_message(query, render_status_text(chat_id), get_back_keyboard("nav_status"))
     elif data == "nav_logs":
@@ -523,7 +600,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update_panel_message(query, render_help_text(), get_back_keyboard())
     elif data == "nav_settings":
         txt = sc(
-            "🎛️ <b>sensitivity mode</b>\n"
+            "🎛️ <b>sensitivity mode (owner only)</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -539,7 +616,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg["threshold"] = STRICT_THRESHOLD
         cfg["enabled"] = True
         txt = sc(
-            "🎛️ <b>sensitivity mode</b>\n"
+            "🎛️ <b>sensitivity mode (owner only)</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -552,7 +629,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg["threshold"] = NORMAL_THRESHOLD
         cfg["enabled"] = True
         txt = sc(
-            "🎛️ <b>sensitivity mode</b>\n"
+            "🎛️ <b>sensitivity mode (owner only)</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -678,7 +755,6 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not cfg["enabled"]:
         return
 
-    # 1. Text, Captions, Sticker Sets & Forwarded Origins
     text_parts = [message.text or "", message.caption or ""]
     if message.sticker and message.sticker.set_name:
         text_parts.append(message.sticker.set_name)
@@ -697,7 +773,6 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await enforce_punishment(message, context, label)
                 return
 
-    # 2. Download & Scan Photos, Static Stickers, Video Stickers (.webm), GIFs, and Videos
     file_obj = None
     media_type = "image"
     is_video_stream = False
@@ -708,7 +783,6 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
         media_type = "18+ photo"
     elif message.sticker:
         if message.sticker.is_video:
-            # Download full .webm video sticker directly (even if thumbnail is None!)
             file_obj = message.sticker
             media_type = "nsfw video sticker"
             is_video_stream = True
@@ -810,7 +884,7 @@ def main():
         )
     )
 
-    logger.info("Privacy Hub AI NSFW Guardian (NudeNet Neural Engine) is live...")
+    logger.info(f"Privacy Hub AI NSFW Guardian live (Owner Locked: {OWNER_ID})...")
     app.run_polling(drop_pending_updates=True)
 
 
