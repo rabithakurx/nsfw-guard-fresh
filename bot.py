@@ -2,6 +2,7 @@ import os
 import re
 import io
 import html
+import tempfile
 import asyncio
 import logging
 import threading
@@ -9,8 +10,10 @@ from datetime import datetime, timedelta, timezone
 from collections import deque
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
+import cv2
 import numpy as np
 from PIL import Image
+from nudenet import NudeDetector
 from telegram import (
     Update,
     BotCommand,
@@ -33,12 +36,36 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Auto-fetches Bot's own DP (Privacy Hub NSFW Logo) as dashboard banner
+# Initialize NudeNet Deep Learning ONNX Detector once at startup
+logger.info("Loading NudeNet AI Vision Model...")
+AI_DETECTOR = NudeDetector()
+logger.info("NudeNet AI Vision Model loaded successfully!")
+
 BANNER_FILE_ID = os.environ.get("BANNER_FILE_ID", "").strip()
 
-# Two clean modes: Strict (0.45) & Normal (0.75)
-STRICT_THRESHOLD = 0.45
-NORMAL_THRESHOLD = 0.75
+# Strict = catches exposed chest/buttocks/genitalia even at 30% confidence
+# Normal = catches explicit nudity/genitalia/exposed parts at 48% confidence
+STRICT_THRESHOLD = 0.30
+NORMAL_THRESHOLD = 0.48
+
+# Explicit body-part labels detected by NudeNet AI
+STRICT_LABELS = {
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "BUTTOCKS_EXPOSED",
+    "ANUS_EXPOSED",
+    "FEMALE_BREAST_COVERED",
+    "BELLY_EXPOSED",
+}
+
+NORMAL_LABELS = {
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "BUTTOCKS_EXPOSED",
+    "ANUS_EXPOSED",
+}
 
 CHAT_SETTINGS = {}
 DEFAULT_SETTINGS = {
@@ -60,11 +87,11 @@ STATS = {
 }
 
 NSFW_TEXT_PATTERNS = [
-    r"\b(nsfw|porn|pornhub|xvideos|xnxx|xxx|nude|nudes|sex|18\+|boobs|tits|dick|cock|pussy|fuck|fucking|bitch|slut|whore|hentai|onlyfans|camgirl|stripchat)\b",
-    r"(t\.me/\+|https?://\S*(porn|xxx|sex|nude|18\+|onlyfans)\S*)",
+    r"\b(nsfw|porn|pornhub|xvideos|xnxx|xhamster|redtube|youporn|xxx|nude|nudes|naked|sex|sexy|18\+|boobs|boob|tits|tit|nipple|nipples|dick|cock|penis|pussy|vagina|fuck|fucking|fucked|fucker|bitch|slut|whore|hentai|onlyfans|camgirl|stripchat|chaturbate|blowjob|handjob|cum|cumming|orgasm|horny|erotic|erotica|masturbat\w*|bdsm|fetish|milf|threesome|incest|rape|cp|csam)\b",
+    r"\b(chut|lund|lavda|lauda|gaand|gand|bhosdi\w*|madarchod|behenchod|randi|chudai|chodna|chodu|mutth\w*|hastmaithun|nangi|nanga|suhagrat|sex\s*chat|video\s*call\s*service|paid\s*girl|call\s*girl|escort)\b",
+    r"(t\.me/\+|https?://\S*(porn|xxx|sex|nude|18\+|onlyfans|adult|desi\s*mms|leaked)\S*)",
 ]
 
-# Small-caps converter matching "ɴsғᴡ ɢᴜᴀʀᴅɪᴀɴ"
 SMALL_CAPS_MAP = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ",
@@ -72,7 +99,6 @@ SMALL_CAPS_MAP = str.maketrans(
 
 
 def sc(text: str) -> str:
-    """Converts English letters to clean small-caps font while preserving HTML tags & commands."""
     parts = re.split(r"(<[^>]+>|/[a-zA-Z0-9_]+)", text)
     out = []
     for part in parts:
@@ -87,7 +113,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Privacy Hub NSFW Guardian is Online.")
+        self.wfile.write(b"Privacy Hub AI NSFW Guardian is Online.")
 
     def log_message(self, format, *args):
         return
@@ -121,37 +147,74 @@ async def auto_delete_later(message, delay: int = 5):
         pass
 
 
-def analyze_image_nsfw_score(image_bytes: bytes) -> float:
+def detect_ai_nsfw_from_image_path(img_path: str, is_strict: bool) -> float:
+    """Runs NudeNet ONNX deep-learning object detection on a single image frame."""
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        img = img.resize((160, 160), Image.Resampling.BILINEAR)
-        arr = np.asarray(img, dtype=np.float32)
-
-        R = arr[:, :, 0]
-        G = arr[:, :, 1]
-        B = arr[:, :, 2]
-
-        Y = 0.299 * R + 0.587 * G + 0.114 * B
-        Cb = 128 - 0.168736 * R - 0.331264 * G + 0.5 * B
-        Cr = 128 + 0.5 * R - 0.418688 * G - 0.081312 * B
-
-        rgb_cond = (R > 95) & (G > 40) & (B > 20) & (R > G) & (R > B) & (np.abs(R - G) > 15)
-        ycbcr_cond = (Y > 80) & (Cb >= 77) & (Cb <= 127) & (Cr >= 133) & (Cr <= 173)
-
-        skin_mask = rgb_cond & ycbcr_cond
-        center_mask = skin_mask[25:135, 25:135]
-
-        total_ratio = float(np.mean(skin_mask))
-        center_ratio = float(np.mean(center_mask))
-
-        score = min(1.0, (total_ratio * 0.65) + (center_ratio * 0.75))
-        return round(score, 3)
+        detections = AI_DETECTOR.detect(img_path)
+        target_classes = STRICT_LABELS if is_strict else NORMAL_LABELS
+        max_conf = 0.0
+        for item in detections:
+            label = item.get("class", "")
+            conf = float(item.get("score", 0.0))
+            if label in target_classes and conf > max_conf:
+                max_conf = conf
+        return round(max_conf, 3)
     except Exception as e:
-        logger.error(f"Image scan error: {e}")
+        logger.error(f"NudeNet detect error: {e}")
         return 0.0
 
 
-# --- Clean Transparent Keyboards (Strict / Normal with ✓) ---
+def scan_file_sync(file_path: str, is_video: bool, is_strict: bool) -> float:
+    """
+    Scans either a static image/sticker (WebP/PNG/JPG) OR extracts multiple frames
+    from a video sticker (.webm), GIF, or MP4 video so moving stickers never bypass!
+    """
+    temp_frames = []
+    try:
+        if not is_video:
+            # Convert WebP/RGBA stickers cleanly to RGB JPG for NudeNet
+            img = Image.open(file_path).convert("RGBA")
+            bg = Image.new("RGBA", img.size, (20, 20, 25, 255))
+            rgb = Image.alpha_composite(bg, img).convert("RGB")
+            jpg_path = file_path + "_clean.jpg"
+            rgb.save(jpg_path, "JPEG", quality=90)
+            temp_frames.append(jpg_path)
+            return detect_ai_nsfw_from_image_path(jpg_path, is_strict)
+        else:
+            cap = cv2.VideoCapture(file_path)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total_frames <= 0:
+                total_frames = 10
+            # Sample 3 frames (start, middle, end) for ultra-fast video/sticker scan
+            sample_indices = sorted(set([0, total_frames // 2, max(0, total_frames - 2)]))
+            best_score = 0.0
+            for idx in sample_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    frame_path = f"{file_path}_f{idx}.jpg"
+                    cv2.imwrite(frame_path, frame)
+                    temp_frames.append(frame_path)
+                    score = detect_ai_nsfw_from_image_path(frame_path, is_strict)
+                    if score > best_score:
+                        best_score = score
+                    if best_score >= 0.50:
+                        break
+            cap.release()
+            return best_score
+    except Exception as e:
+        logger.error(f"Media frame extraction error: {e}")
+        return 0.0
+    finally:
+        for p in temp_frames:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+
+# --- Clean Transparent Keyboards ---
 
 def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -174,7 +237,7 @@ def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
 
 def get_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     cfg = get_cfg(chat_id)
-    is_strict = cfg["threshold"] <= 0.55
+    is_strict = cfg["threshold"] <= 0.35
 
     toggle_text = sc("✓ protection: active") if cfg["enabled"] else sc("✕ protection: paused")
     strict_label = sc("✓ strict") if is_strict else sc("strict")
@@ -198,10 +261,10 @@ def get_back_keyboard(refresh_target: str = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([row])
 
 
-# --- Blockquote Messages in ɴsғᴡ ɢᴜᴀʀᴅɪᴀɴ Font ---
+# --- Blockquote Messages ---
 
 def get_mode_text(thresh: float) -> str:
-    return sc("strict (45%)") if thresh <= 0.55 else sc("normal (75%)")
+    return sc("strict") if thresh <= 0.35 else sc("normal")
 
 
 def render_main_text(chat_id: int) -> str:
@@ -211,9 +274,10 @@ def render_main_text(chat_id: int) -> str:
     return sc(
         "🛡️ <b>privacy hub  |  nsfw guardian</b>\n"
         "<blockquote>"
-        "real-time 18+ media, sticker, gif, and explicit link moderation engine.\n\n"
+        "ai-powered real-time 18+ photo, video sticker, gif &amp; text moderation.\n\n"
         f"• <b>system status:</b> <code>{status}</code>\n"
         f"• <b>filter mode:</b> <code>{mode_label}</code>\n"
+        "• <b>ai engine:</b> <code>nudenet neural vision</code>\n"
         f"• <b>members (1st):</b> delete + {cfg['mute_minutes']}m mute\n"
         "• <b>members (2nd):</b> delete + group kick\n"
         "• <b>group admins:</b> delete + warning only\n"
@@ -269,11 +333,8 @@ def render_help_text() -> str:
         "• <b>members (1st offense):</b> deleted immediately + <b>5-minute mute</b>.\n"
         "• <b>members (2nd offense):</b> deleted immediately + <b>kicked from group</b>.\n"
         "• <b>group admins:</b> content deleted + formal warning (never muted or kicked).\n\n"
-        "<b>3. filter modes</b>\n"
-        "• <b>strict:</b> high-sensitivity protection against borderline skin exposure.\n"
-        "• <b>normal:</b> balanced detection for explicit 18+ content.\n\n"
-        "<b>4. commands</b>\n"
-        "/start · /nsfw · /status · /logs · /setbanner"
+        "<b>3. commands</b>\n"
+        "/start · /nsfw · /status · /logs · /check · /setbanner"
         "</blockquote>"
     )
 
@@ -283,6 +344,7 @@ async def post_init(application: Application):
     await application.bot.set_my_commands([
         BotCommand("start", sc("open nsfw guardian dashboard")),
         BotCommand("nsfw", sc("switch between strict & normal mode")),
+        BotCommand("check", sc("verify bot admin permissions in group")),
         BotCommand("status", sc("view live moderation metrics")),
         BotCommand("logs", sc("inspect recent enforcement logs")),
         BotCommand("help", sc("view setup guide & rules")),
@@ -293,12 +355,40 @@ async def post_init(application: Application):
             photos = await application.bot.get_user_profile_photos(me.id, limit=1)
             if photos and photos.photos:
                 BANNER_FILE_ID = photos.photos[0][-1].file_id
-                logger.info("Loaded Bot's Privacy Hub NSFW logo as banner.")
         except Exception as e:
             logger.warning(f"Could not fetch bot profile photo: {e}")
 
 
 # --- Command & Callback Handlers ---
+
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat.type == "private":
+        await update.message.reply_text(
+            sc("<blockquote>run /check inside your group to verify admin permissions.</blockquote>"),
+            parse_mode="HTML",
+        )
+        return
+
+    me = await context.bot.get_me()
+    member = await context.bot.get_chat_member(chat.id, me.id)
+    is_admin = member.status in ("administrator", "creator")
+    can_del = getattr(member, "can_delete_messages", False)
+    can_ban = getattr(member, "can_restrict_members", False)
+
+    msg = await update.message.reply_text(
+        sc(
+            "🔍 <b>group permission diagnostic</b>\n"
+            "<blockquote>"
+            f"• <b>admin status:</b> {'✓ yes' if is_admin else '✕ no (promote bot to admin!)'}\n"
+            f"• <b>delete messages:</b> {'✓ enabled' if can_del else '✕ missing'}\n"
+            f"• <b>ban / mute users:</b> {'✓ enabled' if can_ban else '✕ missing'}"
+            "</blockquote>"
+        ),
+        parse_mode="HTML",
+    )
+    asyncio.create_task(auto_delete_later(msg, 10))
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -372,7 +462,7 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "🎛️ <b>sensitivity mode</b>\n"
                 "<blockquote>"
                 f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n"
-                "• <b>strict:</b> catches borderline skin &amp; 18+ media.\n"
+                "• <b>strict:</b> catches borderline exposure &amp; 18+ media.\n"
                 "• <b>normal:</b> catches explicit 18+ media &amp; links."
                 "</blockquote>\n"
                 "<i>tap below to select your mode:</i>"
@@ -494,15 +584,13 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
     user_name = user.full_name
     cfg = get_cfg(chat_id)
 
-    # 1. Instant Delete (Members & Admins)
     try:
         await message.delete()
         STATS["deleted"] += 1
     except Exception as e:
-        logger.error(f"Delete failed: {e}")
+        logger.error(f"Delete failed in chat {chat_id}: {e}")
         return
 
-    # 2. Admin Warning Rule (Delete + Warn Only, Never Mute/Kick/Ban)
     is_admin = False
     if chat.type in ("group", "supergroup"):
         is_admin = await is_user_admin(chat_id, user_id, context)
@@ -525,7 +613,6 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
         asyncio.create_task(auto_delete_later(alert, cfg["alert_delete_sec"]))
         return
 
-    # 3. Regular Member Two-Strike Policy: 1st = 5m Mute, 2nd = Kick
     strike_key = (chat_id, user_id)
     strikes = USER_STRIKES.get(strike_key, 0) + 1
     USER_STRIKES[strike_key] = strikes
@@ -591,41 +678,96 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not cfg["enabled"]:
         return
 
-    text_data = message.text or message.caption or ""
-    if text_data:
+    # 1. Text, Captions, Sticker Sets & Forwarded Origins
+    text_parts = [message.text or "", message.caption or ""]
+    if message.sticker and message.sticker.set_name:
+        text_parts.append(message.sticker.set_name)
+    if message.forward_origin:
+        origin_chat = getattr(message.forward_origin, "chat", None)
+        if origin_chat and getattr(origin_chat, "title", None):
+            text_parts.append(origin_chat.title)
+
+    combined_text = " ".join(text_parts).strip()
+    if combined_text:
         STATS["scanned_text"] += 1
-        lower_txt = text_data.lower()
+        lower_txt = combined_text.lower()
         for pat in NSFW_TEXT_PATTERNS:
             if re.search(pat, lower_txt):
-                await enforce_punishment(message, context, "restricted text / link")
+                label = "forwarded 18+ content" if message.forward_origin else "restricted text / link"
+                await enforce_punishment(message, context, label)
                 return
 
+    # 2. Download & Scan Photos, Static Stickers, Video Stickers (.webm), GIFs, and Videos
     file_obj = None
     media_type = "image"
+    is_video_stream = False
+    suffix = ".jpg"
 
     if message.photo:
         file_obj = message.photo[1] if len(message.photo) > 1 else message.photo[0]
         media_type = "18+ photo"
-    elif message.sticker and not message.sticker.is_animated and not message.sticker.is_video:
-        file_obj = message.sticker
-        media_type = "nsfw sticker"
-    elif message.animation and message.animation.thumbnail:
-        file_obj = message.animation.thumbnail
+    elif message.sticker:
+        if message.sticker.is_video:
+            # Download full .webm video sticker directly (even if thumbnail is None!)
+            file_obj = message.sticker
+            media_type = "nsfw video sticker"
+            is_video_stream = True
+            suffix = ".webm"
+        elif message.sticker.is_animated:
+            if message.sticker.thumbnail:
+                file_obj = message.sticker.thumbnail
+                media_type = "nsfw animated sticker"
+                suffix = ".webp"
+        else:
+            file_obj = message.sticker
+            media_type = "nsfw sticker"
+            suffix = ".webp"
+    elif message.animation:
+        file_obj = message.animation.thumbnail or message.animation
         media_type = "nsfw gif"
-    elif message.video and message.video.thumbnail:
-        file_obj = message.video.thumbnail
-        media_type = "18+ video"
+        is_video_stream = (file_obj == message.animation)
+        suffix = ".mp4" if is_video_stream else ".jpg"
+    elif message.video:
+        if message.video.thumbnail:
+            file_obj = message.video.thumbnail
+            media_type = "18+ video"
+        elif (message.video.file_size or 0) <= 5 * 1024 * 1024:
+            file_obj = message.video
+            media_type = "18+ video"
+            is_video_stream = True
+            suffix = ".mp4"
+    elif message.document:
+        mime = (message.document.mime_type or "").lower()
+        if mime.startswith("image/"):
+            file_obj = message.document
+            media_type = "18+ image file"
+        elif message.document.thumbnail:
+            file_obj = message.document.thumbnail
+            media_type = "18+ media file"
 
     if file_obj:
         STATS["scanned_media"] += 1
+        tmp_path = None
         try:
             tg_file = await context.bot.get_file(file_obj.file_id)
-            img_bytes = await tg_file.download_as_bytearray()
-            score = analyze_image_nsfw_score(bytes(img_bytes))
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp_path = tmp.name
+            await tg_file.download_to_drive(tmp_path)
+
+            is_strict = cfg["threshold"] <= 0.35
+            score = await asyncio.to_thread(scan_file_sync, tmp_path, is_video_stream, is_strict)
+            logger.info(f"AI Scan [{media_type}] in {chat_id} -> score={score} (threshold={cfg['threshold']})")
+
             if score >= cfg["threshold"]:
                 await enforce_punishment(message, context, media_type, score)
         except Exception as e:
             logger.error(f"Media scan error: {e}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
 
 
 def main():
@@ -645,6 +787,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("setbanner", cmd_setbanner))
     app.add_handler(CommandHandler("nsfw", cmd_nsfw))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -653,13 +796,21 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button_click))
     app.add_handler(
         MessageHandler(
-            (filters.TEXT | filters.CAPTION | filters.PHOTO | filters.Sticker.ALL | filters.ANIMATION | filters.VIDEO)
+            (
+                filters.TEXT
+                | filters.CAPTION
+                | filters.PHOTO
+                | filters.Sticker.ALL
+                | filters.ANIMATION
+                | filters.VIDEO
+                | filters.Document.ALL
+            )
             & ~filters.COMMAND,
             handle_incoming,
         )
     )
 
-    logger.info("Privacy Hub NSFW Guardian (Small-Caps + Strict/Normal Checkmark UI) is live...")
+    logger.info("Privacy Hub AI NSFW Guardian (NudeNet Neural Engine) is live...")
     app.run_polling(drop_pending_updates=True)
 
 
