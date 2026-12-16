@@ -1,7 +1,6 @@
 import os
 import re
 import io
-import time
 import asyncio
 import logging
 import threading
@@ -33,16 +32,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# In-memory configuration & logs
+# Local banner file stored right inside the repository
+LOCAL_BANNER_PATH = "banner.png"
+
 CHAT_SETTINGS = {}
 DEFAULT_SETTINGS = {
     "enabled": True,
-    "threshold": 0.65,  # Skin/NSFW sensitivity (0.1 = strict, 1.0 = lenient)
+    "threshold": 0.65,
     "mute_minutes": 5,
     "auto_delete_sec": 10,
 }
 
-USER_STRIKES = {}  # {(chat_id, user_id): int}
+USER_STRIKES = {}
 MOD_LOGS = deque(maxlen=50)
 STATS = {
     "scanned_media": 0,
@@ -62,7 +63,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"NSFW Guard Ultra-Fast Bot is Active!")
+        self.wfile.write(b"Privacy Hub NSFW Guard Bot is Active!")
 
     def log_message(self, format, *args):
         return
@@ -82,7 +83,7 @@ def get_cfg(chat_id: int) -> dict:
 
 def record_log(chat_title: str, user_name: str, user_id: int, action: str, item_type: str, score: float = 0.0):
     ts = datetime.now().strftime("%H:%M:%S")
-    score_str = f" ({score:.2f})" if score > 0 else ""
+    score_str = f" ({int(score * 100)}%)" if score > 0 else ""
     entry = f"[{ts}] {action} | {user_name} [{user_id}] | {item_type}{score_str} in {chat_title}"
     MOD_LOGS.appendleft(entry)
 
@@ -96,13 +97,8 @@ async def auto_delete_later(message, delay: int = 10):
 
 
 def analyze_image_nsfw_score(image_bytes: bytes) -> float:
-    """
-    Ultra-fast (<15ms) YCbCr + HSV skin-tone & exposure density detector
-    tuned for Render Free Tier without heavy RAM spikes.
-    """
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        # Resize to 160x160 for millisecond processing
         img = img.resize((160, 160), Image.Resampling.BILINEAR)
         arr = np.asarray(img, dtype=np.float32)
 
@@ -110,7 +106,6 @@ def analyze_image_nsfw_score(image_bytes: bytes) -> float:
         G = arr[:, :, 1]
         B = arr[:, :, 2]
 
-        # RGB & YCbCr skin-tone rules
         Y = 0.299 * R + 0.587 * G + 0.114 * B
         Cb = 128 - 0.168736 * R - 0.331264 * G + 0.5 * B
         Cr = 128 + 0.5 * R - 0.418688 * G - 0.081312 * B
@@ -119,13 +114,11 @@ def analyze_image_nsfw_score(image_bytes: bytes) -> float:
         ycbcr_cond = (Y > 80) & (Cb >= 77) & (Cb <= 127) & (Cr >= 133) & (Cr <= 173)
 
         skin_mask = rgb_cond & ycbcr_cond
-        # Focus slightly higher weight on center frame where subjects appear
         center_mask = skin_mask[25:135, 25:135]
 
         total_ratio = float(np.mean(skin_mask))
         center_ratio = float(np.mean(center_mask))
 
-        # Weighted NSFW exposure score (0.0 to 1.0)
         score = min(1.0, (total_ratio * 0.65) + (center_ratio * 0.75))
         return round(score, 3)
     except Exception as e:
@@ -160,9 +153,9 @@ def get_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(toggle_label, callback_data="act_toggle")],
         [
-            InlineKeyboardButton("🔥 Strict (0.45)", callback_data="thresh_0.45"),
-            InlineKeyboardButton("⚖️ Balanced (0.65)", callback_data="thresh_0.65"),
-            InlineKeyboardButton("🛡️ Lenient (0.80)", callback_data="thresh_0.80"),
+            InlineKeyboardButton("🔥 Strict (45%)", callback_data="thresh_0.45"),
+            InlineKeyboardButton("⚖️ Balanced (65%)", callback_data="thresh_0.65"),
+            InlineKeyboardButton("🛡️ Lenient (80%)", callback_data="thresh_0.80"),
         ],
         [InlineKeyboardButton("🔙 Back to Control Panel", callback_data="nav_main")],
     ])
@@ -179,12 +172,13 @@ def get_back_keyboard(refresh_target: str = None) -> InlineKeyboardMarkup:
 def render_main_text(chat_id: int) -> str:
     cfg = get_cfg(chat_id)
     status = "🟢 ACTIVE" if cfg["enabled"] else "🔴 PAUSED"
+    pct = int(cfg["threshold"] * 100)
     return (
-        "🛡️ **NSFW GUARD PRO — CONTROL PANEL**\n"
+        "🛡️ **PRIVACY HUB NSFW GUARD — CONTROL PANEL**\n"
         "━━━━━━━━━━━━━━━━━━━━━━━\n"
         "Real-time 18+ image, sticker, GIF & text moderation engine.\n\n"
         f"• **System Status:** {status}\n"
-        f"• **NSFW Threshold:** `{cfg['threshold']}`\n"
+        f"• **NSFW Sensitivity:** `{cfg['threshold']}` ({pct}%)\n"
         "• **1st Offense:** `Instant Delete + 5 Min Mute`\n"
         "• **2nd Offense:** `Instant Delete + Instant Kick`\n"
         "• **Alert Cleanup:** `Auto-deletes in 10s`\n\n"
@@ -195,11 +189,12 @@ def render_main_text(chat_id: int) -> str:
 def render_status_text(chat_id: int) -> str:
     cfg = get_cfg(chat_id)
     state = "🟢 Online & Scanning" if cfg["enabled"] else "🔴 Disabled"
+    pct = int(cfg["threshold"] * 100)
     return (
         "📊 **LIVE MODERATION STATUS & STATS**\n"
         "━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"• **Chat Guard:** {state}\n"
-        f"• **Current Threshold:** `{cfg['threshold']}`\n"
+        f"• **Current Threshold:** `{cfg['threshold']}` ({pct}%)\n"
         f"• **Mute Duration:** `{cfg['mute_minutes']} Minutes`\n\n"
         "⚡ **Real-Time Counters:**\n"
         f"• **Images / Stickers Scanned:** `{STATS['scanned_media']}`\n"
@@ -230,23 +225,18 @@ def render_help_text() -> str:
         "📖 **HOW THIS BOT WORKS**\n"
         "━━━━━━━━━━━━━━━━━━━━━━━\n"
         "**1. Required Group Permissions:**\n"
-        "Add this bot as **Admin** with:\n"
-        "• `Delete Messages`\n"
-        "• `Ban Users` (required to Mute & Kick offenders)\n\n"
+        "Promote bot to **Admin** with `Delete Messages` & `Ban Users`.\n\n"
         "**2. Automatic Enforcement:**\n"
-        "• **1st Violation:** Media/text is deleted in milliseconds, and user is **Muted for 5 minutes**.\n"
-        "• **2nd Violation:** Media/text is deleted in milliseconds, and user is **Kicked from the group**.\n\n"
-        "**3. Commands:**\n"
-        "• `/start` — Open button control panel\n"
-        "• `/nsfw 0.65` — Adjust sensitivity (`0.1` strict to `1.0` lenient)\n"
-        "• `/status` — View live scan & action counts\n"
-        "• `/logs` — View recent muted & kicked users"
+        "• **1st Violation:** Deleted instantly + **5 Min Mute**.\n"
+        "• **2nd Violation:** Deleted instantly + **Kicked from group**.\n\n"
+        "**3. Sensitivity Guide:**\n"
+        "• `0.45` (45%) = Strict | `0.65` (65%) = Balanced | `0.80` (80%) = Lenient"
     )
 
 
 async def post_init(application: Application):
     await application.bot.set_my_commands([
-        BotCommand("start", "Open full button control panel"),
+        BotCommand("start", "Open Privacy Hub NSFW dashboard & buttons"),
         BotCommand("nsfw", "Set sensitivity threshold (e.g. /nsfw 0.65)"),
         BotCommand("status", "View live stats & protection state"),
         BotCommand("logs", "Check recent deleted, muted & kicked logs"),
@@ -259,6 +249,19 @@ async def post_init(application: Application):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     me = await context.bot.get_me()
+    if os.path.exists(LOCAL_BANNER_PATH):
+        try:
+            with open(LOCAL_BANNER_PATH, "rb") as photo_file:
+                await update.message.reply_photo(
+                    photo=photo_file,
+                    caption=render_main_text(chat_id),
+                    reply_markup=get_main_keyboard(me.username),
+                    parse_mode="Markdown",
+                )
+            return
+        except Exception as e:
+            logger.warning(f"Local banner send failed, falling back to text: {e}")
+
     await update.message.reply_text(
         render_main_text(chat_id),
         reply_markup=get_main_keyboard(me.username),
@@ -297,8 +300,8 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not context.args:
         await update.message.reply_text(
-            f"🎯 **NSFW Sensitivity Threshold:** `{cfg['threshold']}`\n"
-            "Tap a preset below or type `/nsfw 0.65` (`0.1` = strict, `1.0` = lenient):",
+            f"🎯 **NSFW Sensitivity Threshold:** `{cfg['threshold']}` ({int(cfg['threshold']*100)}%)\n"
+            "Tap a preset below or type `/nsfw 0.65`:",
             reply_markup=get_settings_keyboard(chat_id),
             parse_mode="Markdown",
         )
@@ -320,7 +323,7 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 cfg["threshold"] = val
                 cfg["enabled"] = True
                 m = await update.message.reply_text(
-                    f"✅ **Threshold updated to `{val}`** _(Auto-deletes in 10s)_",
+                    f"✅ **Threshold updated to `{val}` ({int(val*100)}%)** _(Auto-deletes in 10s)_",
                     parse_mode="Markdown",
                 )
                 asyncio.create_task(auto_delete_later(m, 10))
@@ -328,6 +331,13 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("⚠️ Enter a value between `0.1` and `1.0`.", parse_mode="Markdown")
         except ValueError:
             await update.message.reply_text("⚠️ Invalid input. Example: `/nsfw 0.65`", parse_mode="Markdown")
+
+
+async def update_panel_message(query, text: str, markup: InlineKeyboardMarkup):
+    if query.message.photo:
+        await query.edit_message_caption(caption=text, reply_markup=markup, parse_mode="Markdown")
+    else:
+        await query.edit_message_text(text=text, reply_markup=markup, parse_mode="Markdown")
 
 
 async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -339,38 +349,22 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "nav_main":
         me = await context.bot.get_me()
-        await query.edit_message_text(
-            render_main_text(chat_id),
-            reply_markup=get_main_keyboard(me.username),
-            parse_mode="Markdown",
-        )
+        await update_panel_message(query, render_main_text(chat_id), get_main_keyboard(me.username))
     elif data == "nav_status":
-        await query.edit_message_text(
-            render_status_text(chat_id),
-            reply_markup=get_back_keyboard("nav_status"),
-            parse_mode="Markdown",
-        )
+        await update_panel_message(query, render_status_text(chat_id), get_back_keyboard("nav_status"))
     elif data == "nav_logs":
-        await query.edit_message_text(
-            render_logs_text(),
-            reply_markup=get_back_keyboard("nav_logs"),
-            parse_mode="Markdown",
-        )
+        await update_panel_message(query, render_logs_text(), get_back_keyboard("nav_logs"))
     elif data == "nav_help":
-        await query.edit_message_text(
-            render_help_text(),
-            reply_markup=get_back_keyboard(),
-            parse_mode="Markdown",
-        )
+        await update_panel_message(query, render_help_text(), get_back_keyboard())
     elif data == "nav_settings":
-        await query.edit_message_text(
+        txt = (
             "🎯 **ADJUST NSFW SENSITIVITY THRESHOLD**\n"
             "━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Lower threshold = catches more skin/NSFW strictly.\n"
-            "Higher threshold = flags only explicit exposure.",
-            reply_markup=get_settings_keyboard(chat_id),
-            parse_mode="Markdown",
+            "• **45% (Strict):** Blocks even borderline skin exposure.\n"
+            "• **65% (Balanced):** Recommended for most groups.\n"
+            "• **80% (Lenient):** Flags only high-exposure 18+ content."
         )
+        await update_panel_message(query, txt, get_settings_keyboard(chat_id))
     elif data == "act_toggle":
         cfg["enabled"] = not cfg["enabled"]
         await query.edit_message_reply_markup(reply_markup=get_settings_keyboard(chat_id))
@@ -395,15 +389,13 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
     chat_title = chat.title or "Private Chat"
     cfg = get_cfg(chat_id)
 
-    # 1. INSTANT DELETE FIRST (0ms wait)
     try:
         await message.delete()
         STATS["deleted"] += 1
     except Exception as e:
-        logger.error(f"Delete failed (check admin rights): {e}")
+        logger.error(f"Delete failed: {e}")
         return
 
-    # 2. TRACK STRIKES: 1st = 5-min Mute, 2nd = Kick
     strike_key = (chat_id, user_id)
     strikes = USER_STRIKES.get(strike_key, 0) + 1
     USER_STRIKES[strike_key] = strikes
@@ -413,7 +405,6 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
 
     if chat.type in ("group", "supergroup"):
         if strikes == 1:
-            # First offense -> Mute for 5 minutes
             try:
                 until = datetime.now(timezone.utc) + timedelta(minutes=cfg["mute_minutes"])
                 await context.bot.restrict_chat_member(
@@ -432,12 +423,11 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
                 logger.error(f"Mute failed: {e}")
                 status_line = "⚠️ **1st Offense:** Deleted (Grant 'Ban Users' admin right to mute)."
         else:
-            # Second offense -> Kick from group
             try:
                 await context.bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
                 await context.bot.unban_chat_member(chat_id=chat_id, user_id=user_id)
                 STATS["kicked"] += 1
-                USER_STRIKES[strike_key] = 0  # Reset strikes after kick
+                USER_STRIKES[strike_key] = 0
                 action_label = "KICKED (2nd Strike)"
                 status_line = "👢 **2nd Offense:** User has been **KICKED** from the group."
             except Exception as e:
@@ -466,7 +456,6 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not cfg["enabled"]:
         return
 
-    # Check text / caption first (fastest check)
     text_data = message.text or message.caption or ""
     if text_data:
         STATS["scanned_text"] += 1
@@ -476,12 +465,10 @@ async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await enforce_punishment(message, context, "Text/Link")
                 return
 
-    # Check Photos, Stickers, GIFs/Videos thumbnails
     file_obj = None
     media_type = "Image"
 
     if message.photo:
-        # Pick smallest/medium photo size for instant download (<50KB) & millisecond scan
         file_obj = message.photo[1] if len(message.photo) > 1 else message.photo[0]
         media_type = "Photo"
     elif message.sticker and not message.sticker.is_animated and not message.sticker.is_video:
@@ -514,7 +501,6 @@ def main():
 
     threading.Thread(target=run_health_server, daemon=True).start()
 
-    # concurrent_updates=True ensures zero queue delay when multiple images arrive at once
     app = (
         Application.builder()
         .token(token)
@@ -537,7 +523,7 @@ def main():
         )
     )
 
-    logger.info("NSFW Guard Ultra-Fast Bot is live and polling...")
+    logger.info("Privacy Hub NSFW Guard Bot is live...")
     app.run_polling(drop_pending_updates=True)
 
 
