@@ -32,8 +32,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Local banner file stored right inside the repository
-LOCAL_BANNER_PATH = "banner.png"
+# Banner storage: auto-fetches Bot's own DP (Privacy Hub NSFW logo) on startup
+BANNER_FILE_ID = os.environ.get("BANNER_FILE_ID", "").strip()
 
 CHAT_SETTINGS = {}
 DEFAULT_SETTINGS = {
@@ -63,7 +63,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Privacy Hub NSFW Guard Bot is Active!")
+        self.wfile.write(b"Privacy Hub NSFW Guard is Online.")
 
     def log_message(self, format, *args):
         return
@@ -83,8 +83,8 @@ def get_cfg(chat_id: int) -> dict:
 
 def record_log(chat_title: str, user_name: str, user_id: int, action: str, item_type: str, score: float = 0.0):
     ts = datetime.now().strftime("%H:%M:%S")
-    score_str = f" ({int(score * 100)}%)" if score > 0 else ""
-    entry = f"[{ts}] {action} | {user_name} [{user_id}] | {item_type}{score_str} in {chat_title}"
+    score_str = f" · {int(score * 100)}%" if score > 0 else ""
+    entry = f"{ts} | {action} | {user_name} ({user_id}) | {item_type}{score_str}"
     MOD_LOGS.appendleft(entry)
 
 
@@ -122,25 +122,25 @@ def analyze_image_nsfw_score(image_bytes: bytes) -> float:
         score = min(1.0, (total_ratio * 0.65) + (center_ratio * 0.75))
         return round(score, 3)
     except Exception as e:
-        logger.error(f"Image analysis error: {e}")
+        logger.error(f"Image scan error: {e}")
         return 0.0
 
 
-# --- UI Keyboards & Texts ---
+# --- Sleek & Professional UI Keyboards ---
 
 def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📊 Live Status", callback_data="nav_status"),
-            InlineKeyboardButton("📜 Action Logs", callback_data="nav_logs"),
+            InlineKeyboardButton("◈  Live Status", callback_data="nav_status"),
+            InlineKeyboardButton("◈  Action Logs", callback_data="nav_logs"),
         ],
         [
-            InlineKeyboardButton("🎯 Sensitivity (/nsfw)", callback_data="nav_settings"),
-            InlineKeyboardButton("📖 Rules & Help", callback_data="nav_help"),
+            InlineKeyboardButton("◈  Sensitivity", callback_data="nav_settings"),
+            InlineKeyboardButton("◈  Documentation", callback_data="nav_help"),
         ],
         [
             InlineKeyboardButton(
-                "➕ Add Bot to Group",
+                "＋  Add Guardian to Group",
                 url=f"https://t.me/{bot_username}?startgroup=true",
             )
         ],
@@ -149,122 +149,153 @@ def get_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
 
 def get_settings_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     cfg = get_cfg(chat_id)
-    toggle_label = "🟢 Guard: ON (Tap to Pause)" if cfg["enabled"] else "🔴 Guard: OFF (Tap to Enable)"
+    toggle_label = "●  Protection: ENABLED" if cfg["enabled"] else "○  Protection: PAUSED"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(toggle_label, callback_data="act_toggle")],
         [
-            InlineKeyboardButton("🔥 Strict (45%)", callback_data="thresh_0.45"),
-            InlineKeyboardButton("⚖️ Balanced (65%)", callback_data="thresh_0.65"),
-            InlineKeyboardButton("🛡️ Lenient (80%)", callback_data="thresh_0.80"),
+            InlineKeyboardButton("Strict · 45%", callback_data="thresh_0.45"),
+            InlineKeyboardButton("Balanced · 65%", callback_data="thresh_0.65"),
+            InlineKeyboardButton("Lenient · 80%", callback_data="thresh_0.80"),
         ],
-        [InlineKeyboardButton("🔙 Back to Control Panel", callback_data="nav_main")],
+        [InlineKeyboardButton("‹  Back to Dashboard", callback_data="nav_main")],
     ])
 
 
 def get_back_keyboard(refresh_target: str = None) -> InlineKeyboardMarkup:
     row = []
     if refresh_target:
-        row.append(InlineKeyboardButton("🔄 Refresh", callback_data=refresh_target))
-    row.append(InlineKeyboardButton("🔙 Main Menu", callback_data="nav_main"))
+        row.append(InlineKeyboardButton("↻  Refresh", callback_data=refresh_target))
+    row.append(InlineKeyboardButton("‹  Dashboard", callback_data="nav_main"))
     return InlineKeyboardMarkup([row])
 
 
+# --- Clean, Well-Structured Typography ---
+
 def render_main_text(chat_id: int) -> str:
     cfg = get_cfg(chat_id)
-    status = "🟢 ACTIVE" if cfg["enabled"] else "🔴 PAUSED"
+    status = "ACTIVE" if cfg["enabled"] else "PAUSED"
     pct = int(cfg["threshold"] * 100)
     return (
-        "🛡️ **PRIVACY HUB NSFW GUARD — CONTROL PANEL**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Real-time 18+ image, sticker, GIF & text moderation engine.\n\n"
-        f"• **System Status:** {status}\n"
-        f"• **NSFW Sensitivity:** `{cfg['threshold']}` ({pct}%)\n"
-        "• **1st Offense:** `Instant Delete + 5 Min Mute`\n"
-        "• **2nd Offense:** `Instant Delete + Instant Kick`\n"
-        "• **Alert Cleanup:** `Auto-deletes in 10s`\n\n"
-        "👇 **Use the buttons below to inspect logs or adjust sensitivity:**"
+        "**PRIVACY HUB  |  NSFW GUARDIAN**\n"
+        "──────────────────────────\n"
+        "_Automated real-time moderation engine for 18+ media, stickers, GIFs, and explicit links._\n\n"
+        f"▸ **Engine State:** `{status}`\n"
+        f"▸ **Detection Threshold:** `{cfg['threshold']}` `({pct}%)`\n"
+        f"▸ **Strike 1 Penalty:** `Delete + {cfg['mute_minutes']}m Mute`\n"
+        "▸ **Strike 2 Penalty:** `Delete + Instant Kick`\n"
+        f"▸ **Alert Cleanup:** `Auto-delete in {cfg['auto_delete_sec']}s`\n\n"
+        "_Select a module below to inspect logs or configure thresholds._"
     )
 
 
 def render_status_text(chat_id: int) -> str:
     cfg = get_cfg(chat_id)
-    state = "🟢 Online & Scanning" if cfg["enabled"] else "🔴 Disabled"
+    state = "ONLINE" if cfg["enabled"] else "PAUSED"
     pct = int(cfg["threshold"] * 100)
     return (
-        "📊 **LIVE MODERATION STATUS & STATS**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• **Chat Guard:** {state}\n"
-        f"• **Current Threshold:** `{cfg['threshold']}` ({pct}%)\n"
-        f"• **Mute Duration:** `{cfg['mute_minutes']} Minutes`\n\n"
-        "⚡ **Real-Time Counters:**\n"
-        f"• **Images / Stickers Scanned:** `{STATS['scanned_media']}`\n"
-        f"• **Text Messages Scanned:** `{STATS['scanned_text']}`\n"
-        f"• **18+ Content Deleted:** `{STATS['deleted']}`\n"
-        f"• **Users Muted (1st Strike):** `{STATS['muted']}`\n"
-        f"• **Users Kicked (2nd Strike):** `{STATS['kicked']}`"
+        "**SYSTEM TELEMETRY  |  LIVE STATUS**\n"
+        "──────────────────────────\n"
+        f"▸ **Chat Protection:** `{state}`\n"
+        f"▸ **Active Threshold:** `{cfg['threshold']}` `({pct}%)`\n"
+        f"▸ **Mute Duration:** `{cfg['mute_minutes']} Minutes`\n\n"
+        "**MODERATION METRICS**\n"
+        f"▸ **Media Scanned:** `{STATS['scanned_media']}`\n"
+        f"▸ **Messages Scanned:** `{STATS['scanned_text']}`\n"
+        f"▸ **Content Removed:** `{STATS['deleted']}`\n"
+        f"▸ **Users Muted (1st):** `{STATS['muted']}`\n"
+        f"▸ **Users Kicked (2nd):** `{STATS['kicked']}`"
     )
 
 
 def render_logs_text() -> str:
     if not MOD_LOGS:
         return (
-            "📜 **MODERATION & ACTION LOGS**\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "_No violations logged yet. Everything is clean!_"
+            "**MODERATION AUDIT LOGS**\n"
+            "──────────────────────────\n"
+            "_No policy violations recorded yet. All monitored chats are clean._"
         )
-    lines = "\n".join([f"• `{entry}`" for entry in list(MOD_LOGS)[:15]])
+    lines = "\n".join([f"`{entry}`" for entry in list(MOD_LOGS)[:12]])
     return (
-        "📜 **RECENT VIOLATION LOGS (Last 15)**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "**MODERATION AUDIT LOGS  |  RECENT 12**\n"
+        "──────────────────────────\n"
         f"{lines}"
     )
 
 
 def render_help_text() -> str:
     return (
-        "📖 **HOW THIS BOT WORKS**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "**1. Required Group Permissions:**\n"
-        "Promote bot to **Admin** with `Delete Messages` & `Ban Users`.\n\n"
-        "**2. Automatic Enforcement:**\n"
-        "• **1st Violation:** Deleted instantly + **5 Min Mute**.\n"
-        "• **2nd Violation:** Deleted instantly + **Kicked from group**.\n\n"
-        "**3. Sensitivity Guide:**\n"
-        "• `0.45` (45%) = Strict | `0.65` (65%) = Balanced | `0.80` (80%) = Lenient"
+        "**SETUP & COMMAND REFERENCE**\n"
+        "──────────────────────────\n"
+        "**1. Administrator Permissions**\n"
+        "Promote the bot to **Admin** with `Delete Messages` and `Ban Users` enabled.\n\n"
+        "**2. Enforcement Policy**\n"
+        "▸ **First Offense:** Media/message is deleted immediately and the user is **muted for 5 minutes**.\n"
+        "▸ **Second Offense:** Media/message is deleted immediately and the user is **kicked from the group**.\n\n"
+        "**3. Commands**\n"
+        "▸ `/start` — Open control dashboard\n"
+        "▸ `/nsfw 0.65` — Set threshold (`0.1` to `1.0`)\n"
+        "▸ `/status` — View live system telemetry\n"
+        "▸ `/logs` — Inspect recent enforcement actions\n"
+        "▸ `/setbanner` — Reply to any photo to update banner"
     )
 
 
 async def post_init(application: Application):
+    global BANNER_FILE_ID
     await application.bot.set_my_commands([
-        BotCommand("start", "Open Privacy Hub NSFW dashboard & buttons"),
-        BotCommand("nsfw", "Set sensitivity threshold (e.g. /nsfw 0.65)"),
-        BotCommand("status", "View live stats & protection state"),
-        BotCommand("logs", "Check recent deleted, muted & kicked logs"),
-        BotCommand("help", "Setup guide & rules"),
+        BotCommand("start", "Open Privacy Hub control dashboard"),
+        BotCommand("nsfw", "Configure sensitivity threshold"),
+        BotCommand("status", "View live moderation metrics"),
+        BotCommand("logs", "Inspect recent enforcement logs"),
+        BotCommand("help", "View setup guide & commands"),
     ])
+    # Automatically fetch the Bot's own Profile Photo (Privacy Hub NSFW Logo) as banner
+    if not BANNER_FILE_ID:
+        try:
+            me = await application.bot.get_me()
+            photos = await application.bot.get_user_profile_photos(me.id, limit=1)
+            if photos and photos.photos:
+                BANNER_FILE_ID = photos.photos[0][-1].file_id
+                logger.info("Loaded Bot's Privacy Hub NSFW profile photo as banner.")
+        except Exception as e:
+            logger.warning(f"Could not fetch bot profile photo: {e}")
 
 
-# --- Command & Button Handlers ---
+# --- Command & Callback Handlers ---
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     me = await context.bot.get_me()
-    if os.path.exists(LOCAL_BANNER_PATH):
+    caption = render_main_text(chat_id)
+    markup = get_main_keyboard(me.username)
+
+    if BANNER_FILE_ID:
         try:
-            with open(LOCAL_BANNER_PATH, "rb") as photo_file:
-                await update.message.reply_photo(
-                    photo=photo_file,
-                    caption=render_main_text(chat_id),
-                    reply_markup=get_main_keyboard(me.username),
-                    parse_mode="Markdown",
-                )
+            await update.message.reply_photo(
+                photo=BANNER_FILE_ID,
+                caption=caption,
+                reply_markup=markup,
+                parse_mode="Markdown",
+            )
             return
         except Exception as e:
-            logger.warning(f"Local banner send failed, falling back to text: {e}")
+            logger.warning(f"Banner send failed: {e}")
 
+    await update.message.reply_text(caption, reply_markup=markup, parse_mode="Markdown")
+
+
+async def cmd_setbanner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global BANNER_FILE_ID
+    reply = update.message.reply_to_message
+    if not reply or not reply.photo:
+        await update.message.reply_text(
+            "Reply to any image with `/setbanner` to set it as the dashboard banner.",
+            parse_mode="Markdown",
+        )
+        return
+    BANNER_FILE_ID = reply.photo[-1].file_id
     await update.message.reply_text(
-        render_main_text(chat_id),
-        reply_markup=get_main_keyboard(me.username),
+        "Banner updated successfully. Send `/start` to preview.",
         parse_mode="Markdown",
     )
 
@@ -300,8 +331,9 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not context.args:
         await update.message.reply_text(
-            f"🎯 **NSFW Sensitivity Threshold:** `{cfg['threshold']}` ({int(cfg['threshold']*100)}%)\n"
-            "Tap a preset below or type `/nsfw 0.65`:",
+            f"**NSFW SENSITIVITY THRESHOLD**\n"
+            f"▸ Current Setting: `{cfg['threshold']}` `({int(cfg['threshold']*100)}%)`\n\n"
+            "Select a preset below or use `/nsfw 0.65`:",
             reply_markup=get_settings_keyboard(chat_id),
             parse_mode="Markdown",
         )
@@ -310,11 +342,11 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     arg = context.args[0].lower()
     if arg == "on":
         cfg["enabled"] = True
-        m = await update.message.reply_text("🟢 **NSFW Guard ENABLED.**", parse_mode="Markdown")
+        m = await update.message.reply_text("▸ **NSFW Guardian:** `ENABLED`", parse_mode="Markdown")
         asyncio.create_task(auto_delete_later(m, 10))
     elif arg == "off":
         cfg["enabled"] = False
-        m = await update.message.reply_text("🔴 **NSFW Guard PAUSED.**", parse_mode="Markdown")
+        m = await update.message.reply_text("▸ **NSFW Guardian:** `PAUSED`", parse_mode="Markdown")
         asyncio.create_task(auto_delete_later(m, 10))
     else:
         try:
@@ -323,14 +355,14 @@ async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 cfg["threshold"] = val
                 cfg["enabled"] = True
                 m = await update.message.reply_text(
-                    f"✅ **Threshold updated to `{val}` ({int(val*100)}%)** _(Auto-deletes in 10s)_",
+                    f"▸ **Threshold Updated:** `{val}` `({int(val*100)}%)`",
                     parse_mode="Markdown",
                 )
                 asyncio.create_task(auto_delete_later(m, 10))
             else:
-                await update.message.reply_text("⚠️ Enter a value between `0.1` and `1.0`.", parse_mode="Markdown")
+                await update.message.reply_text("Enter a value between `0.1` and `1.0`.", parse_mode="Markdown")
         except ValueError:
-            await update.message.reply_text("⚠️ Invalid input. Example: `/nsfw 0.65`", parse_mode="Markdown")
+            await update.message.reply_text("Invalid format. Example: `/nsfw 0.65`", parse_mode="Markdown")
 
 
 async def update_panel_message(query, text: str, markup: InlineKeyboardMarkup):
@@ -358,11 +390,11 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update_panel_message(query, render_help_text(), get_back_keyboard())
     elif data == "nav_settings":
         txt = (
-            "🎯 **ADJUST NSFW SENSITIVITY THRESHOLD**\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "• **45% (Strict):** Blocks even borderline skin exposure.\n"
-            "• **65% (Balanced):** Recommended for most groups.\n"
-            "• **80% (Lenient):** Flags only high-exposure 18+ content."
+            "**SENSITIVITY CONFIGURATION**\n"
+            "──────────────────────────\n"
+            "▸ **Strict (45%):** Flags borderline exposure.\n"
+            "▸ **Balanced (65%):** Recommended default.\n"
+            "▸ **Lenient (80%):** Flags high exposure only."
         )
         await update_panel_message(query, txt, get_settings_keyboard(chat_id))
     elif data == "act_toggle":
@@ -401,7 +433,7 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
     USER_STRIKES[strike_key] = strikes
 
     action_label = "DELETED"
-    status_line = "⚠️ **Warning (1/2):** Content removed."
+    status_line = "▸ **Action:** Content removed (`Strike 1/2`)"
 
     if chat.type in ("group", "supergroup"):
         if strikes == 1:
@@ -414,33 +446,34 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
                     until_date=until,
                 )
                 STATS["muted"] += 1
-                action_label = "MUTED (5m)"
+                action_label = "MUTED 5M"
                 status_line = (
-                    f"🔇 **1st Offense:** Muted for **{cfg['mute_minutes']} minutes**.\n"
-                    "❗ _Next violation will result in an immediate KICK._"
+                    f"▸ **Penalty:** Muted for `{cfg['mute_minutes']} minutes` (`Strike 1/2`)\n"
+                    "▸ **Notice:** _Next violation results in an immediate kick._"
                 )
             except Exception as e:
                 logger.error(f"Mute failed: {e}")
-                status_line = "⚠️ **1st Offense:** Deleted (Grant 'Ban Users' admin right to mute)."
+                status_line = "▸ **Action:** Deleted _(Grant 'Ban Users' admin right to mute)_"
         else:
             try:
                 await context.bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
                 await context.bot.unban_chat_member(chat_id=chat_id, user_id=user_id)
                 STATS["kicked"] += 1
                 USER_STRIKES[strike_key] = 0
-                action_label = "KICKED (2nd Strike)"
-                status_line = "👢 **2nd Offense:** User has been **KICKED** from the group."
+                action_label = "KICKED"
+                status_line = "▸ **Penalty:** Removed from group (`Strike 2/2`)"
             except Exception as e:
                 logger.error(f"Kick failed: {e}")
-                status_line = "⚠️ **2nd Offense:** Deleted (Grant 'Ban Users' admin right to kick)."
+                status_line = "▸ **Action:** Deleted _(Grant 'Ban Users' admin right to kick)_"
 
     record_log(chat_title, user_name, user_id, action_label, item_type, score)
 
     alert = await chat.send_message(
-        f"🚫 **18+ / NSFW {item_type} Removed Instantly**\n"
-        f"• **User:** {user.mention_markdown()}\n"
-        f"{status_line}\n"
-        f"_(Auto-deleting notice in 10s)_",
+        f"**RESTRICTED CONTENT REMOVED**\n"
+        "──────────────────────────\n"
+        f"▸ **User:** {user.mention_markdown()}\n"
+        f"▸ **Detected:** `{item_type}`\n"
+        f"{status_line}",
         parse_mode="Markdown",
     )
     asyncio.create_task(auto_delete_later(alert, cfg["auto_delete_sec"]))
@@ -510,6 +543,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("setbanner", cmd_setbanner))
     app.add_handler(CommandHandler("nsfw", cmd_nsfw))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("logs", cmd_logs))
@@ -523,7 +557,7 @@ def main():
         )
     )
 
-    logger.info("Privacy Hub NSFW Guard Bot is live...")
+    logger.info("Privacy Hub NSFW Guardian is live...")
     app.run_polling(drop_pending_updates=True)
 
 
