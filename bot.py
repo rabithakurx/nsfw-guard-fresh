@@ -41,8 +41,8 @@ logger.info("Loading NudeNet AI Vision Model...")
 AI_DETECTOR = NudeDetector()
 logger.info("NudeNet AI Vision Model loaded successfully!")
 
-# Permanent Owner ID Lock (8707763476)
-OWNER_ID: int = int(os.environ.get("OWNER_ID", "8707763476").strip())
+# Global Bot Owner ID (8707763476) — controls global audit logs & banner
+BOT_OWNER_ID: int = int(os.environ.get("OWNER_ID", "8707763476").strip())
 
 BANNER_FILE_ID = os.environ.get("BANNER_FILE_ID", "").strip()
 
@@ -131,15 +131,32 @@ def get_cfg(chat_id: int) -> dict:
     return CHAT_SETTINGS[chat_id]
 
 
-def is_owner(user_id: int) -> bool:
-    return user_id == OWNER_ID
+def is_bot_owner(user_id: int) -> bool:
+    return user_id == BOT_OWNER_ID
 
 
-def record_log(user_name: str, user_id: int, action: str, item_type: str, score: float = 0.0):
+async def can_manage_chat(chat, user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Returns True if user is the Global Bot Owner OR the Group Owner/Admin of that specific group.
+    Regular group members always return False.
+    """
+    if is_bot_owner(user_id):
+        return True
+    if chat.type == "private":
+        return False
+    try:
+        member = await context.bot.get_chat_member(chat.id, user_id)
+        return member.status in ("creator", "administrator")
+    except Exception:
+        return False
+
+
+def record_log(chat_title: str, user_name: str, user_id: int, action: str, item_type: str, score: float = 0.0):
     ts = datetime.now().strftime("%H:%M")
-    safe_name = html.escape(user_name[:18])
+    safe_chat = html.escape((chat_title or "Chat")[:14])
+    safe_name = html.escape(user_name[:16])
     score_str = f" · {int(score * 100)}%" if score > 0 else ""
-    entry = f"[{ts}] {sc(action)} — {safe_name} ({user_id}) · {sc(item_type)}{score_str}"
+    entry = f"[{ts}] {safe_chat} | {sc(action)} — {safe_name} ({user_id}) · {sc(item_type)}{score_str}"
     MOD_LOGS.appendleft(entry)
 
 
@@ -211,9 +228,10 @@ def scan_file_sync(file_path: str, is_video: bool, is_strict: bool) -> float:
                     pass
 
 
-# --- Owner-Only vs Public Keyboards ---
+# --- Keyboards ---
 
-def get_owner_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+def get_bot_owner_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+    """Full dashboard for Bot Owner (includes private global Action Logs)."""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(sc("📊 live status"), callback_data="nav_status"),
@@ -232,8 +250,16 @@ def get_owner_main_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     ])
 
 
-def get_public_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+def get_group_control_keyboard(bot_username: str) -> InlineKeyboardMarkup:
+    """
+    Clean dashboard for Group Owners/Admins who add the bot to their group.
+    No global logs button — only their own group settings & guide.
+    """
     return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(sc("🎛️ mode settings"), callback_data="nav_settings"),
+            InlineKeyboardButton(sc("📘 guide & rules"), callback_data="nav_help"),
+        ],
         [
             InlineKeyboardButton(
                 sc("➕ add guardian to group"),
@@ -275,15 +301,19 @@ def get_mode_text(thresh: float) -> str:
     return sc("strict") if thresh <= 0.35 else sc("normal")
 
 
-def render_owner_main_text(chat_id: int) -> str:
+def render_dashboard_text(chat_id: int, is_global_owner: bool) -> str:
     cfg = get_cfg(chat_id)
     status = sc("active") if cfg["enabled"] else sc("paused")
     mode_label = get_mode_text(cfg["threshold"])
+    role_note = (
+        sc("🔒 <i>bot owner panel — private logs &amp; controls active.</i>")
+        if is_global_owner
+        else sc("🛡️ <i>group owner/admin controls — regular members are restricted.</i>")
+    )
     return sc(
-        "🛡️ <b>privacy hub  |  nsfw guardian (owner panel)</b>\n"
+        "🛡️ <b>privacy hub  |  nsfw guardian</b>\n"
         "<blockquote>"
         "ai-powered real-time 18+ photo, video sticker, gif &amp; text moderation.\n\n"
-        f"• <b>owner id:</b> <code>{OWNER_ID}</code>\n"
         f"• <b>system status:</b> <code>{status}</code>\n"
         f"• <b>filter mode:</b> <code>{mode_label}</code>\n"
         f"• <b>members (1st):</b> delete + {cfg['mute_minutes']}m mute\n"
@@ -291,18 +321,7 @@ def render_owner_main_text(chat_id: int) -> str:
         "• <b>group admins:</b> delete + warning only\n"
         f"• <b>alert timer:</b> vanishes in {cfg['alert_delete_sec']}s"
         "</blockquote>\n"
-        "🔒 <i>private owner controls — hidden from all other users:</i>"
-    )
-
-
-def render_public_text() -> str:
-    return sc(
-        "🛡️ <b>privacy hub  |  nsfw guardian</b>\n"
-        "<blockquote>"
-        "automated ai moderation guard protecting groups from 18+ media, stickers, gifs, and explicit links.\n\n"
-        "• <b>status:</b> <code>online &amp; active</code>\n"
-        "• <b>access:</b> <code>owner-locked control panel</code>"
-        "</blockquote>"
+        f"{role_note}"
     )
 
 
@@ -344,24 +363,42 @@ def render_logs_text() -> str:
 
 def render_help_text() -> str:
     return sc(
-        "📘 <b>owner setup &amp; enforcement guide</b>\n"
+        "📘 <b>setup &amp; enforcement guide</b>\n"
         "<blockquote>"
         "<b>1. required group permissions</b>\n"
-        "promote the bot to <b>admin</b> with <code>delete messages</code> and <code>ban users</code> enabled.\n\n"
+        "add the bot to your group and promote it to <b>admin</b> with <code>delete messages</code> and <code>ban users</code> enabled.\n\n"
         "<b>2. enforcement policy</b>\n"
         "• <b>members (1st offense):</b> deleted immediately + <b>5-minute mute</b>.\n"
         "• <b>members (2nd offense):</b> deleted immediately + <b>kicked from group</b>.\n"
         "• <b>group admins:</b> content deleted + formal warning (never muted or kicked).\n\n"
-        "<b>3. private owner commands</b>\n"
-        "/start · /nsfw · /status · /logs · /check · /setbanner"
+        "<b>3. group owner / admin commands</b>\n"
+        "/start · /nsfw · /check · /help"
         "</blockquote>"
     )
 
 
-async def post_init(application: Application):
+async def fetch_bot_banner_if_needed(bot) -> str:
     global BANNER_FILE_ID
+    if BANNER_FILE_ID:
+        return BANNER_FILE_ID
+    try:
+        me = await bot.get_me()
+        photos = await bot.get_user_profile_photos(me.id, limit=1)
+        if photos and photos.photos:
+            BANNER_FILE_ID = photos.photos[0][-1].file_id
+            logger.info(f"Fetched bot banner file_id: {BANNER_FILE_ID}")
+    except Exception as e:
+        logger.warning(f"Could not fetch bot profile photo: {e}")
+    return BANNER_FILE_ID
+
+
+async def post_init(application: Application):
+    await fetch_bot_banner_if_needed(application.bot)
     await application.bot.set_my_commands([
         BotCommand("start", sc("open nsfw guardian")),
+        BotCommand("nsfw", sc("group owner: strict / normal mode")),
+        BotCommand("check", sc("verify bot group permissions")),
+        BotCommand("help", sc("setup guide & rules")),
     ])
     try:
         await application.bot.set_my_commands(
@@ -370,73 +407,116 @@ async def post_init(application: Application):
                 BotCommand("nsfw", sc("switch strict / normal mode")),
                 BotCommand("logs", sc("view private audit logs")),
                 BotCommand("status", sc("view live telemetry")),
-                BotCommand("setbanner", sc("update dashboard banner")),
+                BotCommand("setbanner", sc("update global banner")),
                 BotCommand("check", sc("check group permissions")),
             ],
-            scope=BotCommandScopeChat(chat_id=OWNER_ID),
+            scope=BotCommandScopeChat(chat_id=BOT_OWNER_ID),
         )
     except Exception as e:
-        logger.warning(f"Owner command scope will register once owner messages bot: {e}")
-
-    if not BANNER_FILE_ID:
-        try:
-            me = await application.bot.get_me()
-            photos = await application.bot.get_user_profile_photos(me.id, limit=1)
-            if photos and photos.photos:
-                BANNER_FILE_ID = photos.photos[0][-1].file_id
-        except Exception as e:
-            logger.warning(f"Could not fetch bot profile photo: {e}")
-
-
-async def deny_non_owner(update: Update):
-    msg = await update.message.reply_text(
-        sc("<blockquote>⛔ <b>access denied:</b> this command is restricted to the bot owner.</blockquote>"),
-        parse_mode="HTML",
-    )
-    asyncio.create_task(auto_delete_later(msg, 4))
+        logger.warning(f"Owner command scope pending first DM: {e}")
 
 
 # --- Command & Callback Handlers ---
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    chat_id = update.effective_chat.id
+    chat = update.effective_chat
     me = await context.bot.get_me()
 
-    if is_owner(user.id):
-        caption = render_owner_main_text(chat_id)
-        markup = get_owner_main_keyboard(me.username)
-        if BANNER_FILE_ID:
-            try:
-                await update.message.reply_photo(
-                    photo=BANNER_FILE_ID,
-                    caption=caption,
-                    reply_markup=markup,
-                    parse_mode="HTML",
-                )
-                return
-            except Exception as e:
-                logger.warning(f"Banner send failed: {e}")
-        await update.message.reply_text(caption, reply_markup=markup, parse_mode="HTML")
-    else:
-        await update.message.reply_text(
-            render_public_text(),
-            reply_markup=get_public_keyboard(me.username),
+    owner_flag = is_bot_owner(user.id)
+    caption = render_dashboard_text(chat.id, owner_flag)
+    markup = get_bot_owner_keyboard(me.username) if owner_flag else get_group_control_keyboard(me.username)
+
+    banner = await fetch_bot_banner_if_needed(context.bot)
+    if banner:
+        try:
+            await update.message.reply_photo(
+                photo=banner,
+                caption=caption,
+                reply_markup=markup,
+                parse_mode="HTML",
+            )
+            return
+        except Exception as e:
+            logger.warning(f"Banner send failed: {e}")
+
+    await update.message.reply_text(caption, reply_markup=markup, parse_mode="HTML")
+
+
+async def cmd_setbanner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_bot_owner(update.effective_user.id):
+        m = await update.message.reply_text(
+            sc("<blockquote>⛔ <b>access denied:</b> only the bot owner can change the global banner.</blockquote>"),
             parse_mode="HTML",
         )
+        asyncio.create_task(auto_delete_later(m, 4))
+        return
+
+    global BANNER_FILE_ID
+    reply = update.message.reply_to_message
+    if not reply or not reply.photo:
+        await update.message.reply_text(
+            sc("<blockquote>reply to any image with /setbanner to update the banner for all users.</blockquote>"),
+            parse_mode="HTML",
+        )
+        return
+    BANNER_FILE_ID = reply.photo[-1].file_id
+    await update.message.reply_text(
+        sc("<blockquote>✓ global banner updated for all users and groups. send /start to preview.</blockquote>"),
+        parse_mode="HTML",
+    )
+
+
+async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_bot_owner(update.effective_user.id):
+        m = await update.message.reply_text(
+            sc("<blockquote>⛔ <b>access denied:</b> audit logs are private to the bot owner.</blockquote>"),
+            parse_mode="HTML",
+        )
+        asyncio.create_task(auto_delete_later(m, 4))
+        return
+
+    await update.message.reply_text(
+        render_logs_text(),
+        reply_markup=get_back_keyboard("nav_logs"),
+        parse_mode="HTML",
+    )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_bot_owner(update.effective_user.id):
+        m = await update.message.reply_text(
+            sc("<blockquote>⛔ <b>access denied:</b> global telemetry is private to the bot owner.</blockquote>"),
+            parse_mode="HTML",
+        )
+        asyncio.create_task(auto_delete_later(m, 4))
+        return
+
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(
+        render_status_text(chat_id),
+        reply_markup=get_back_keyboard("nav_status"),
+        parse_mode="HTML",
+    )
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
-
     chat = update.effective_chat
+    user = update.effective_user
+
     if chat.type == "private":
         await update.message.reply_text(
-            sc("<blockquote>run /check inside your group to verify admin permissions.</blockquote>"),
+            sc("<blockquote>add me to your group and run /check there to verify permissions.</blockquote>"),
             parse_mode="HTML",
         )
+        return
+
+    if not await can_manage_chat(chat, user.id, context):
+        m = await update.message.reply_text(
+            sc("<blockquote>⛔ <b>restricted:</b> only the group owner or admins can run /check.</blockquote>"),
+            parse_mode="HTML",
+        )
+        asyncio.create_task(auto_delete_later(m, 4))
         return
 
     me = await context.bot.get_me()
@@ -459,56 +539,7 @@ async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(auto_delete_later(msg, 10))
 
 
-async def cmd_setbanner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
-
-    global BANNER_FILE_ID
-    reply = update.message.reply_to_message
-    if not reply or not reply.photo:
-        await update.message.reply_text(
-            sc("<blockquote>reply to any image with /setbanner to update the owner dashboard banner.</blockquote>"),
-            parse_mode="HTML",
-        )
-        return
-    BANNER_FILE_ID = reply.photo[-1].file_id
-    await update.message.reply_text(
-        sc("<blockquote>✓ owner banner updated successfully. send /start to preview.</blockquote>"),
-        parse_mode="HTML",
-    )
-
-
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
-
-    chat_id = update.effective_chat.id
-    await update.message.reply_text(
-        render_status_text(chat_id),
-        reply_markup=get_back_keyboard("nav_status"),
-        parse_mode="HTML",
-    )
-
-
-async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
-
-    await update.message.reply_text(
-        render_logs_text(),
-        reply_markup=get_back_keyboard("nav_logs"),
-        parse_mode="HTML",
-    )
-
-
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
-
     await update.message.reply_text(
         render_help_text(),
         reply_markup=get_back_keyboard(),
@@ -517,25 +548,39 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_nsfw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update.effective_user.id):
-        await deny_non_owner(update)
-        return
+    chat = update.effective_chat
+    user = update.effective_user
+    cfg = get_cfg(chat.id)
 
-    chat_id = update.effective_chat.id
-    cfg = get_cfg(chat_id)
+    # Allow Bot Owner OR the Group Owner/Admins of this group; block regular members
+    if chat.type in ("group", "supergroup"):
+        if not await can_manage_chat(chat, user.id, context):
+            m = await update.message.reply_text(
+                sc("<blockquote>⛔ <b>restricted:</b> only the group owner or admins can change mode settings.</blockquote>"),
+                parse_mode="HTML",
+            )
+            asyncio.create_task(auto_delete_later(m, 4))
+            return
+    elif not is_bot_owner(user.id):
+        m = await update.message.reply_text(
+            sc("<blockquote>use /nsfw inside your own group to configure your group's protection mode.</blockquote>"),
+            parse_mode="HTML",
+        )
+        asyncio.create_task(auto_delete_later(m, 5))
+        return
 
     if not context.args:
         await update.message.reply_text(
             sc(
-                "🎛️ <b>sensitivity mode (owner only)</b>\n"
+                "🎛️ <b>group sensitivity mode</b>\n"
                 "<blockquote>"
                 f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n"
                 "• <b>strict:</b> catches borderline exposure &amp; 18+ media.\n"
                 "• <b>normal:</b> catches explicit 18+ media &amp; links."
                 "</blockquote>\n"
-                "<i>tap below to select your mode:</i>"
+                "<i>tap below to select mode for this group:</i>"
             ),
-            reply_markup=get_settings_keyboard(chat_id),
+            reply_markup=get_settings_keyboard(chat.id),
             parse_mode="HTML",
         )
         return
@@ -576,22 +621,40 @@ async def update_panel_message(query, text: str, markup: InlineKeyboardMarkup):
 async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
-
-    if not is_owner(user_id):
-        await query.answer(
-            "⛔ Owner Only: Logs & settings are restricted to the bot owner.",
-            show_alert=True,
-        )
-        return
-
-    await query.answer()
-    chat_id = query.message.chat.id
+    chat = query.message.chat
+    chat_id = chat.id
     data = query.data
     cfg = get_cfg(chat_id)
 
+    # 1. Global Logs & Telemetry: STRICTLY Bot Owner Only (8707763476)
+    if data in ("nav_logs", "nav_status") and not is_bot_owner(user_id):
+        await query.answer("⛔ Bot Owner Only: Global logs are private.", show_alert=True)
+        return
+
+    # 2. Group Settings / Toggle / Mode: Allowed for Bot Owner OR that Group's Owner/Admins; blocked for regular members
+    if data in ("nav_settings", "act_toggle", "mode_strict", "mode_normal"):
+        if chat.type in ("group", "supergroup"):
+            allowed = await can_manage_chat(chat, user_id, context)
+            if not allowed:
+                await query.answer(
+                    "⛔ Group Owner / Admin Only: Regular members cannot change settings.",
+                    show_alert=True,
+                )
+                return
+        elif not is_bot_owner(user_id):
+            await query.answer(
+                "ℹ️ Add this bot to your group to configure your group's settings.",
+                show_alert=True,
+            )
+            return
+
+    await query.answer()
+    owner_flag = is_bot_owner(user_id)
+
     if data == "nav_main":
         me = await context.bot.get_me()
-        await update_panel_message(query, render_owner_main_text(chat_id), get_owner_main_keyboard(me.username))
+        markup = get_bot_owner_keyboard(me.username) if owner_flag else get_group_control_keyboard(me.username)
+        await update_panel_message(query, render_dashboard_text(chat_id, owner_flag), markup)
     elif data == "nav_status":
         await update_panel_message(query, render_status_text(chat_id), get_back_keyboard("nav_status"))
     elif data == "nav_logs":
@@ -600,7 +663,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update_panel_message(query, render_help_text(), get_back_keyboard())
     elif data == "nav_settings":
         txt = sc(
-            "🎛️ <b>sensitivity mode (owner only)</b>\n"
+            "🎛️ <b>group sensitivity mode</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -616,7 +679,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg["threshold"] = STRICT_THRESHOLD
         cfg["enabled"] = True
         txt = sc(
-            "🎛️ <b>sensitivity mode (owner only)</b>\n"
+            "🎛️ <b>group sensitivity mode</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -629,7 +692,7 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg["threshold"] = NORMAL_THRESHOLD
         cfg["enabled"] = True
         txt = sc(
-            "🎛️ <b>sensitivity mode (owner only)</b>\n"
+            "🎛️ <b>group sensitivity mode</b>\n"
             "<blockquote>"
             f"• <b>active mode:</b> <code>{get_mode_text(cfg['threshold'])}</code>\n\n"
             "• <b>strict:</b> maximum security against borderline exposure.\n"
@@ -653,6 +716,7 @@ async def is_user_admin(chat_id: int, user_id: int, context: ContextTypes.DEFAUL
 async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_type: str, score: float = 0.0):
     chat = message.chat
     chat_id = chat.id
+    chat_title = chat.title or "Private"
     user = message.from_user
     if not user:
         return
@@ -674,7 +738,7 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
 
     if is_admin:
         STATS["admin_warns"] += 1
-        record_log(user_name, user_id, "admin warn", item_type, score)
+        record_log(chat_title, user_name, user_id, "admin warn", item_type, score)
 
         alert = await chat.send_message(
             sc("🛡️ <b>admin moderation notice</b>\n")
@@ -730,7 +794,7 @@ async def enforce_punishment(message, context: ContextTypes.DEFAULT_TYPE, item_t
                 logger.error(f"Kick failed: {e}")
                 status_block = sc("• <b>action:</b> removed <i>(grant 'ban users' permission to kick)</i>")
 
-    record_log(user_name, user_id, action_label, item_type, score)
+    record_log(chat_title, user_name, user_id, action_label, item_type, score)
 
     alert = await chat.send_message(
         f"{header_title}\n"
@@ -884,7 +948,7 @@ def main():
         )
     )
 
-    logger.info(f"Privacy Hub AI NSFW Guardian live (Owner Locked: {OWNER_ID})...")
+    logger.info(f"Privacy Hub AI NSFW Guardian live (Bot Owner: {BOT_OWNER_ID})...")
     app.run_polling(drop_pending_updates=True)
 
 
